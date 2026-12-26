@@ -12,10 +12,20 @@ on:
         required: false
         type: string
         default: 'karthik22296'
+      coverage-artifact:
+        description: 'Optional GitHub artifact name containing coverage reports'
+        required: false
+        type: string
+        default: ''
+      coverage-path:
+        description: 'Optional path to extract the coverage artifact into'
+        required: false
+        type: string
+        default: 'backend/TestResults'
     secrets:
       SONAR_TOKEN:
-        description: 'SonarCloud authentication token'
-        required: true
+        description: 'SonarCloud authentication token (skips cleanly if unset)'
+        required: false
 
 permissions:
   contents: read
@@ -27,15 +37,37 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
+      - name: Check Sonar token configuration
+        id: sonar_check
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if [ -n "$SONAR_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::SONAR_TOKEN secret is not set yet; skipping SonarCloud scan."
+          fi
+
+      - name: Download coverage artifact
+        if: steps.sonar_check.outputs.enabled == 'true' && inputs.coverage-artifact != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ inputs.coverage-artifact }}
+          path: ${{ inputs.coverage-path }}
+
       - name: SonarCloud Scan
-        uses: SonarSource/sonarcloud-github-action@v3
+        if: steps.sonar_check.outputs.enabled == 'true'
+        uses: SonarSource/sonarqube-scan-action@v6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL || 'https://sonarcloud.io' }}
         with:
           args: >
             -Dsonar.projectKey=${{ inputs.project-key }}
