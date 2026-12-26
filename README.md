@@ -123,6 +123,7 @@ permissions:
   contents: read
   pull-requests: write
   statuses: write
+  checks: read
 
 jobs:
   review:
@@ -130,6 +131,7 @@ jobs:
       contents: read
       pull-requests: write
       statuses: write
+      checks: read
     uses: Karthik22296/.github/.github/workflows/pr-review.yml@main
     secrets: inherit
 ```
