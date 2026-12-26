@@ -1,0 +1,290 @@
+name: Central Full-Stack CI & Security Pipeline
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: Pipeline slice to run (all, backend, frontend)
+        required: false
+        type: string
+        default: 'all'
+      backend-dir:
+        description: Path to .NET backend directory
+        required: false
+        type: string
+        default: 'backend'
+      backend-solution:
+        description: Solution or project file inside backend-dir (optional)
+        required: false
+        type: string
+        default: ''
+      dotnet-version:
+        description: .NET SDK version
+        required: false
+        type: string
+        default: '10.0.x'
+      frontend-dir:
+        description: Path to Node/Angular frontend directory
+        required: false
+        type: string
+        default: 'frontend'
+      node-version:
+        description: Node.js version
+        required: false
+        type: string
+        default: '22'
+      frontend-build-command:
+        description: Command to build the frontend
+        required: false
+        type: string
+        default: 'npm run build'
+      frontend-test-command:
+        description: Command to test the frontend (leave empty to skip)
+        required: false
+        type: string
+        default: 'npx ng test --watch=false'
+      check-inline-scripts:
+        description: Fail if src/index.html contains inline <script> tags (strict CSP)
+        required: false
+        type: boolean
+        default: false
+      verify-frontend-file:
+        description: Optional emitted file path relative to frontend-dir to verify exists
+        required: false
+        type: string
+        default: ''
+      run-sonar:
+        description: Run SonarCloud/SonarQube scan when SONAR_TOKEN is configured
+        required: false
+        type: boolean
+        default: true
+      sonar-project-key:
+        description: Optional SonarCloud project key override
+        required: false
+        type: string
+        default: ''
+      sonar-organization:
+        description: SonarCloud organization
+        required: false
+        type: string
+        default: 'karthik22296'
+    secrets:
+      SONAR_TOKEN:
+        description: SonarCloud/SonarQube authentication token (optional — skips cleanly if unset)
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  secret-scan:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  backend:
+    name: Backend (.NET Build, Vuln Scan & Tests)
+    if: inputs.target == 'all' || inputs.target == 'backend'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.backend-dir }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ inputs.dotnet-version }}
+
+      - name: Restore dependencies
+        env:
+          TARGET_SLN: ${{ inputs.backend-solution }}
+        run: dotnet restore $TARGET_SLN
+
+      - name: Build (Release, warnings as errors)
+        env:
+          TARGET_SLN: ${{ inputs.backend-solution }}
+        run: dotnet build $TARGET_SLN --configuration Release --no-restore -warnaserror
+
+      - name: Check for vulnerable NuGet packages
+        env:
+          TARGET_SLN: ${{ inputs.backend-solution }}
+        run: |
+          dotnet list $TARGET_SLN package --vulnerable --include-transitive > vuln-report.txt
+          cat vuln-report.txt
+          if grep -E "(High|Critical)" vuln-report.txt; then
+            echo "::error::High or Critical NuGet vulnerabilities detected!"
+            exit 1
+          fi
+
+      - name: Run unit and integration tests with coverage
+        env:
+          TARGET_SLN: ${{ inputs.backend-solution }}
+        run: >
+          dotnet test $TARGET_SLN
+          --configuration Release
+          --no-build
+          --collect:"XPlat Code Coverage;Format=opencover"
+          --results-directory ./TestResults
+          --logger "trx;LogFileName=test-results.trx"
+
+      - name: Upload backend coverage artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage
+          path: ${{ inputs.backend-dir }}/TestResults/**/coverage.opencover.xml
+          retention-days: 7
+          if-no-files-found: ignore
+
+  frontend:
+    name: Frontend (Audit, Build & Tests)
+    if: inputs.target == 'all' || inputs.target == 'frontend'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.frontend-dir }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.frontend-dir }}/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit production npm dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Verify zero inline script tags in index.html (strict CSP)
+        if: inputs.check-inline-scripts
+        run: |
+          if grep -E "<script(?![^>]*\bsrc=)" src/index.html; then
+            echo "::error::Inline <script> tag found in src/index.html; breaks strict script-src 'self' CSP."
+            exit 1
+          fi
+
+      - name: Production build
+        env:
+          BUILD_CMD: ${{ inputs.frontend-build-command }}
+        run: eval "$BUILD_CMD"
+
+      - name: Verify required output file exists
+        if: inputs.verify-frontend-file != ''
+        env:
+          REQUIRED_FILE: ${{ inputs.verify-frontend-file }}
+        run: test -f "$REQUIRED_FILE"
+
+      - name: Run frontend unit tests
+        if: inputs.frontend-test-command != ''
+        env:
+          TEST_CMD: ${{ inputs.frontend-test-command }}
+        run: eval "$TEST_CMD"
+
+  sonar:
+    name: SonarQube / SonarCloud Scan (Optional)
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    if: >
+      inputs.run-sonar &&
+      always() &&
+      (needs.backend.result == 'success' || needs.frontend.result == 'success') &&
+      needs.backend.result != 'failure' &&
+      needs.frontend.result != 'failure'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check Sonar token configuration
+        id: sonar_check
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if [ -n "$SONAR_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::SONAR_TOKEN secret is not set yet; skipping Sonar scan."
+          fi
+
+      - name: Download backend coverage
+        if: steps.sonar_check.outputs.enabled == 'true' && needs.backend.result == 'success'
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: backend-coverage
+          path: ${{ inputs.backend-dir }}/TestResults
+
+      - name: Run SonarCloud Scan
+        if: steps.sonar_check.outputs.enabled == 'true'
+        uses: SonarSource/sonarqube-scan-action@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL || 'https://sonarcloud.io' }}
+        with:
+          args: >
+            ${{ inputs.sonar-project-key != '' && format('-Dsonar.projectKey={0}', inputs.sonar-project-key) || '' }}
+            ${{ inputs.sonar-organization != '' && format('-Dsonar.organization={0}', inputs.sonar-organization) || '' }}
+
+  pipeline-summary:
+    name: Pipeline Summary
+    needs: [secret-scan, backend, frontend, sonar]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish visual pipeline summary
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_INPUT: ${{ inputs.target }}
+          BACKEND_DIR: ${{ inputs.backend-dir }}
+          FRONTEND_DIR: ${{ inputs.frontend-dir }}
+          SEC_RESULT: ${{ needs.secret-scan.result }}
+          BE_RESULT: ${{ needs.backend.result }}
+          FE_RESULT: ${{ needs.frontend.result }}
+          SONAR_RESULT: ${{ needs.sonar.result }}
+        run: |
+          badge() {
+            case "$1" in
+              success)   echo "🟢 Passed" ;;
+              failure)   echo "🔴 Failed" ;;
+              cancelled) echo "🟠 Cancelled" ;;
+              skipped)   echo "⚪ Skipped" ;;
+              *)         echo "🟡 $1" ;;
+            esac
+          }
+
+          {
+            echo "## Pipeline Summary"
+            echo ""
+            echo "**Trigger:** \`${EVENT_NAME}\` · **Target:** \`${TARGET_INPUT}\`"
+            echo ""
+            echo "| Stage | Scope | Status |"
+            echo "| --- | --- | --- |"
+            echo "| **Secret Scan (Gitleaks)** | Repository | $(badge "$SEC_RESULT") |"
+            echo "| **Backend (.NET)** | \`${BACKEND_DIR}/**\` | $(badge "$BE_RESULT") |"
+            echo "| **Frontend** | \`${FRONTEND_DIR}/**\` | $(badge "$FE_RESULT") |"
+            echo "| **SonarCloud (Optional)** | Full Stack | $(badge "$SONAR_RESULT") |"
+          } >> "$GITHUB_STEP_SUMMARY"

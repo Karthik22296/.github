@@ -1,0 +1,95 @@
+name: Central Azure Web App Deploy (.NET)
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: Azure Web App name (without .azurewebsites.net)
+        required: false
+        type: string
+        default: ''
+      working-directory:
+        description: Working directory containing the .NET solution/project
+        required: false
+        type: string
+        default: 'backend'
+      project-path:
+        description: Path to .csproj relative to working-directory
+        required: true
+        type: string
+      solution-path:
+        description: Optional solution path relative to working-directory for restore
+        required: false
+        type: string
+        default: ''
+      dotnet-version:
+        description: .NET SDK version
+        required: false
+        type: string
+        default: '10.0.x'
+      environment:
+        description: GitHub Environment name
+        required: false
+        type: string
+        default: 'production'
+    secrets:
+      AZURE_WEBAPP_PUBLISH_PROFILE:
+        description: Azure Web App publish profile XML (optional — skips cleanly if unset)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: azure-deploy-${{ github.repository }}-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    name: Build & Deploy .NET API to Azure
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Check Azure deployment configuration
+        id: azure_check
+        env:
+          APP_NAME: ${{ inputs.app-name }}
+          PUBLISH_PROFILE: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
+        run: |
+          if [ -z "$APP_NAME" ] || [ -z "$PUBLISH_PROFILE" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::app-name and/or AZURE_WEBAPP_PUBLISH_PROFILE not configured yet; skipping Azure deploy."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup .NET SDK
+        if: steps.azure_check.outputs.enabled == 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ inputs.dotnet-version }}
+
+      - name: Restore backend dependencies
+        if: steps.azure_check.outputs.enabled == 'true'
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          RESTORE_TARGET: ${{ inputs.solution-path || inputs.project-path }}
+        run: dotnet restore "$RESTORE_TARGET"
+
+      - name: Publish API (Release)
+        if: steps.azure_check.outputs.enabled == 'true'
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PROJECT_PATH: ${{ inputs.project-path }}
+        run: dotnet publish "$PROJECT_PATH" --configuration Release --no-restore --output ./publish
+
+      - name: Deploy to Azure Web App
+        if: steps.azure_check.outputs.enabled == 'true'
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ inputs.app-name }}
+          publish-profile: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
+          package: ${{ inputs.working-directory }}/publish
